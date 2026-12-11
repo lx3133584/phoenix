@@ -180,6 +180,14 @@ class TestTemplateFormatDetection:
             ("Numbers: {123} and {true}", TemplateFormat.F_STRING),
             ("Python literals: {True} and {False}", TemplateFormat.MUSTACHE),
             ("Mixed: {None} and {null}", TemplateFormat.F_STRING),
+            ("Similarity: {similarity:.2f}", TemplateFormat.F_STRING),
+            ("Turn: {turn:03d}", TemplateFormat.F_STRING),
+            ('Compact JSON: {"k": 1}', TemplateFormat.MUSTACHE),
+            ("Informal object: {key: value}", TemplateFormat.MUSTACHE),
+            ("Numeric object fragment: {count: 3}", TemplateFormat.MUSTACHE),
+            ("Status object: {http: 200}", TemplateFormat.MUSTACHE),
+            ("Unclosed brace: {abc", TemplateFormat.MUSTACHE),
+            ("Unclosed spec: {score:.2f", TemplateFormat.MUSTACHE),
         ],
     )
     def test_format_detection(self, template: str, expected: TemplateFormat) -> None:
@@ -221,6 +229,24 @@ class TestFormatters:
 
         extracted_vars = formatter.extract_variables(template)
         assert set(extracted_vars) == {"environment", "user"}
+
+    def test_fstring_extract_formatted_variables(self) -> None:
+        formatter = FStringFormatter()
+        template = "Score {score:.2f}, turn {turn:03d}, plain {name}"
+        assert formatter.extract_formatted_variables(template) == {"score", "turn"}
+
+    def test_fstring_extract_formatted_variables_empty_without_spec(self) -> None:
+        formatter = FStringFormatter()
+        assert formatter.extract_formatted_variables("Hello {name}, {count}") == set()
+
+    def test_mustache_has_no_formatted_variables(self) -> None:
+        formatter = MustacheFormatter()
+        assert formatter.extract_formatted_variables("Hello {{name}} {{count}}") == set()
+
+    def test_string_and_width_specs_are_not_numeric_formatted(self) -> None:
+        formatter = FStringFormatter()
+        template = "Name {name:s}, padded {label:>10}, count {count:3}"
+        assert formatter.extract_formatted_variables(template) == set()
 
     def test_mustache_extract_variables_uses_root_for_dotted_paths(self) -> None:
         formatter = MustacheFormatter()

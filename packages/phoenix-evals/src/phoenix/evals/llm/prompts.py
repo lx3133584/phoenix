@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from enum import Enum
 from string import Formatter
 from textwrap import dedent
-from typing import Any, Dict, List, Literal, Optional, Protocol, TypedDict, Union
+from typing import Any, Dict, List, Literal, Optional, Protocol, Set, TypedDict, Union
 
 import pystache  # type: ignore
 from opentelemetry.trace import Tracer
@@ -274,6 +274,21 @@ class TemplateFormatter(ABC):
         """
         return {var: "string" for var in self.extract_variables(template)}
 
+    def extract_formatted_variables(self, template: str) -> Set[str]:
+        """Return variable names that carry a non-empty Python format spec.
+
+        Format specs (e.g. ``{score:.2f}`` or ``{turn:03d}``) require the value to
+        keep its native type so :func:`format` can apply the spec.  Mustache
+        templates have no equivalent, so the default is an empty set.
+
+        Args:
+            template (str): The template string to analyze.
+
+        Returns:
+            Set[str]: Variable names used with a format spec.
+        """
+        return set()
+
 
 class MustacheFormatter(TemplateFormatter):
     """Formatter for mustache-style templates using pystache.
@@ -403,6 +418,117 @@ class FStringFormatter(TemplateFormatter):
 
         return field_names
 
+    def extract_formatted_variables(self, template: str) -> Set[str]:
+        """Return f-string variable names whose spec needs a native numeric value.
+
+        Unlike :meth:`extract_variables`, this keeps the format spec from the
+        parsed field so callers can avoid JSON-stringifying values that a
+        numeric format code (e.g. ``{score:.2f}``, ``{turn:03d}``) cannot be
+        applied to after SmartString coercion. String/width specs such as
+        ``{name:s}`` or ``{name:>10}`` stay on the string path.
+        """
+        formatter = Formatter()
+        formatted: Set[str] = set()
+        for _, field_name, format_spec, _ in formatter.parse(template):
+            if (
+                field_name is not None
+                and format_spec
+                and _format_spec_requires_native_number(formatter, format_spec)
+            ):
+                formatted.add(field_name)
+        return formatted
+
+
+class _FormatSpecProbe:
+    """Probe value that resolves nested format-spec fields to the width ``2``."""
+
+    def __format__(self, format_spec: str) -> str:
+        return "2"
+
+    def __getattr__(self, name: str) -> "_FormatSpecProbe":
+        return self
+
+    def __getitem__(self, key: Any) -> "_FormatSpecProbe":
+        return self
+
+
+class _FormatSpecProbeNamespace(dict):
+    """Mapping that answers every nested format-spec field with :class:`_FormatSpecProbe`."""
+
+    def __missing__(self, key: str) -> _FormatSpecProbe:
+        return _FORMAT_SPEC_PROBE
+
+
+_FORMAT_SPEC_PROBE = _FormatSpecProbe()
+
+# Format mini-language type codes that require a numeric value.
+_NUMERIC_FORMAT_TYPE_CODES = frozenset("bcdeEfFgGnoOxX%")
+
+
+def _format_spec_requires_native_number(formatter: Formatter, format_spec: str) -> bool:
+    """Return whether *format_spec* only works on a native number, not a string.
+
+    The evaluator coerces ordinary variables to JSON strings before rendering,
+    so a spec that accepts a string needs no special typing. We require an
+    explicit numeric type code as the final spec character (which keeps bare
+    width fragments such as ``{count: 3}`` out, since those are indistinguishable
+    from unquoted object literals) and confirm with int/float/str probes. Nested
+    replacement fields (e.g. ``{score:.{n}f}``) are substituted with a probe
+    first.
+    """
+    try:
+        resolved_spec = formatter.vformat(format_spec, (), _FormatSpecProbeNamespace())
+    except Exception:
+        resolved_spec = format_spec
+    if not resolved_spec or resolved_spec[-1] not in _NUMERIC_FORMAT_TYPE_CODES:
+        return False
+    numeric_ok = False
+    for value in (1, 1.5):
+        try:
+            format(value, resolved_spec)
+        except (TypeError, ValueError):
+            continue
+        numeric_ok = True
+        break
+    if not numeric_ok:
+        return False
+    try:
+        format("x", resolved_spec)
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _extract_fstring_format_spec_vars(template: str) -> List[str]:
+    """Return f-string field names carrying a numeric format spec.
+
+    The regex-based detector skips every field containing ``:`` to avoid
+    treating single-brace JSON fragments as f-strings, but that also hides real
+    format specs (e.g. ``{score:.2f}``).  :class:`string.Formatter` exposes the
+    spec directly.  JSON object fragments parse with a *quoted* field name
+    (``{"k": 1}`` -> field ``"k"``), so quoted field names are excluded; bare
+    width/object fragments such as ``{count: 3}`` lack a numeric type code and
+    are rejected by :func:`_format_spec_requires_native_number`.  Malformed
+    braces make :meth:`Formatter.parse` raise; detection must stay fail-soft and
+    fall back to the regex/default classification.
+    """
+    formatter = Formatter()
+    names: List[str] = []
+    try:
+        parsed_fields = list(formatter.parse(template))
+    except ValueError:
+        return names
+    for _, field_name, format_spec, _ in parsed_fields:
+        if field_name is None or not format_spec:
+            continue
+        if '"' in field_name or "'" in field_name:
+            continue
+        if not _format_spec_requires_native_number(formatter, format_spec):
+            continue
+        if field_name not in names:
+            names.append(field_name)
+    return names
+
 
 def detect_template_format(template: str) -> TemplateFormat:
     """Detect whether a template uses mustache ({{variable}}) or f-string ({variable}) format.
@@ -449,6 +575,11 @@ def detect_template_format(template: str) -> TemplateFormat:
             continue
 
         clear_fstring_vars.append(content)
+
+    # A format spec is unambiguous f-string syntax. The scan above skips fields
+    # containing ":" (to avoid single-brace JSON), so recover genuine specs here;
+    # quoted JSON keys are filtered out by the helper.
+    clear_fstring_vars.extend(_extract_fstring_format_spec_vars(template))
 
     if clear_mustache_vars and not clear_fstring_vars:
         return TemplateFormat.MUSTACHE
@@ -519,6 +650,10 @@ class ContentPartTemplate(ABC):
         """
         pass
 
+    def formatted_variables(self) -> Set[str]:
+        """Variable names that carry a format spec and must keep their type."""
+        return set()
+
     @abstractmethod
     def render(self, variables: Dict[str, Any]) -> ContentPart:
         """Render this template to a concrete ContentPart.
@@ -567,6 +702,10 @@ class TextContentPartTemplate(ContentPartTemplate):
             Dict mapping variable names to ``"string"`` or ``"section"``.
         """
         return self._formatter.extract_variables_with_types(self.text)
+
+    def formatted_variables(self) -> Set[str]:
+        """Return variables used with a format spec in this text template."""
+        return self._formatter.extract_formatted_variables(self.text)
 
     def render(self, variables: Dict[str, Any]) -> TextContentPart:
         """Render the text template to a TextContentPart."""
@@ -748,6 +887,13 @@ class MessageTemplate:
                     merged[var] = var_type
         return merged
 
+    def formatted_variables(self) -> Set[str]:
+        """Variables that carry a format spec across all content parts."""
+        formatted: Set[str] = set()
+        for template in self._content_templates:
+            formatted.update(template.formatted_variables())
+        return formatted
+
     def render(self, variables: Dict[str, Any]) -> Message:
         """Render the message template with the given variables.
 
@@ -863,6 +1009,7 @@ class PromptTemplate:
     _is_string: bool
     _variables: List[str]
     _variable_types: Dict[str, Literal["string", "section"]]
+    _formatted_variables: Set[str]
     template_format: Optional[TemplateFormat]
 
     def __init__(
@@ -894,6 +1041,7 @@ class PromptTemplate:
                 self._is_string = template._is_string
                 self._variables = template._variables
                 self._variable_types = template._variable_types
+                self._formatted_variables = template._formatted_variables
                 self.template_format = template.template_format
                 return
             template = template._template
@@ -959,11 +1107,14 @@ class PromptTemplate:
 
         # Cache variable type info (section vs string) from the message templates.
         merged: Dict[str, Literal["string", "section"]] = {}
+        formatted: Set[str] = set()
         for msg_template in self._messages:
             for var, var_type in msg_template.variable_types().items():
                 if var_type == "section" or var not in merged:
                     merged[var] = var_type
+            formatted.update(msg_template.formatted_variables())
         self._variable_types = merged
+        self._formatted_variables = formatted
 
     @property
     def template(self) -> PromptLike:
@@ -1000,6 +1151,16 @@ class PromptTemplate:
             Dict mapping each variable name to ``"string"`` or ``"section"``.
         """
         return self._variable_types
+
+    @property
+    def formatted_variables(self) -> Set[str]:
+        """Variable names used with an f-string format spec.
+
+        These variables must keep their native (non-string) value so that Python
+        formatting (e.g. ``{score:.2f}``) can apply the spec.  All other string
+        variables are JSON-serialised by the evaluator input model.
+        """
+        return self._formatted_variables
 
     def render(self, variables: Dict[str, Any], tracer: Optional[Tracer] = None) -> List[Message]:
         """Render the template with the given variables.

@@ -682,13 +682,21 @@ class LLMEvaluator(Evaluator, Generic[_ModelT]):
         # If no explicit input_schema, build a type-aware Pydantic model:
         #   - section vars ({{#var}}, {{^var}}) → Any, passed through unchanged
         #     so pystache can iterate lists / use dicts for conditionals
-        #   - string vars ({{var}}, {var}) → SmartString, JSON-serialised if
+        #   - f-string vars with a format spec ({score:.2f}) → Any, preserving the
+        #     native value so Python formatting can apply the spec; coercing them to
+        #     a JSON string would raise (e.g. format("0.88", ".2f") fails) (#18689)
+        #   - other string vars ({{var}}, {var}) → SmartString, JSON-serialised if
         #     not already a string (produces valid JSON, unlike str())
         if input_schema is None:
             model_name = f"{name.capitalize()}Input"
             var_types = self._prompt_template.variable_types
+            formatted_vars = self._prompt_template.formatted_variables
             field_defs: Dict[str, Tuple[Any, Any]] = {
-                var: (Any, ...) if var_types.get(var) == "section" else (SmartString, ...)
+                var: (
+                    (Any, ...)
+                    if var_types.get(var) == "section" or var in formatted_vars
+                    else (SmartString, ...)
+                )
                 for var in required_fields
             }
             input_schema = create_model(

@@ -654,6 +654,158 @@ class TestClassificationEvaluator:
         assert len(result) == 1
         assert result[0].score == 1.0
 
+    @pytest.mark.parametrize(
+        ("template", "variable", "value", "expected_rendered"),
+        [
+            pytest.param(
+                "Similarity: {similarity:.2f}",
+                "similarity",
+                0.87654,
+                "Similarity: 0.88",
+                id="float-format-spec-keeps-number",
+            ),
+            pytest.param(
+                "Turn: {turn:03d}",
+                "turn",
+                7,
+                "Turn: 007",
+                id="int-format-spec-keeps-number",
+            ),
+            pytest.param(
+                "Score: {score}",
+                "score",
+                0.87654,
+                "Score: 0.87654",
+                id="no-format-spec-still-json-coerced",
+            ),
+        ],
+    )
+    def test_fstring_format_spec_preserves_typed_value(
+        self, template, variable, value, expected_rendered
+    ):
+        """Format-spec f-string vars keep their type so Python formatting applies (#18689)."""
+
+        class CapturingMockLLM(MockLLM):
+            def __init__(self):
+                super().__init__()
+                self.prompts: List[str] = []
+
+            def generate_classifications(
+                self, prompt, criteria, include_explanation=True, method=None
+            ):
+                self.prompts.append(prompt)
+                return super().generate_classifications(
+                    prompt, criteria, include_explanation=include_explanation, method=method
+                )
+
+        llm = CapturingMockLLM()
+        evaluator = ClassificationEvaluator(
+            name="judge",
+            llm=llm,
+            prompt_template=PromptTemplate(template=template, template_format="f-string"),
+            choices={"good": 1.0, "bad": 0.0},
+        )
+
+        [score] = evaluator.evaluate({variable: value})
+
+        assert score is not None
+        assert llm.prompts, "expected the rendered prompt to be sent to the model"
+        prompt_arg = llm.prompts[0]
+        if isinstance(prompt_arg, list):
+            prompt_text = " ".join(
+                message.get("content", "") for message in prompt_arg if isinstance(message, dict)
+            )
+        else:
+            prompt_text = str(prompt_arg)
+        assert expected_rendered in prompt_text
+
+    def test_fstring_format_spec_autodetected_without_explicit_format(self):
+        """A spec-only f-string is detected even when template_format is omitted (#18689)."""
+
+        class CapturingMockLLM(MockLLM):
+            def __init__(self):
+                super().__init__()
+                self.prompts: List[str] = []
+
+            def generate_classifications(
+                self, prompt, criteria, include_explanation=True, method=None
+            ):
+                self.prompts.append(prompt)
+                return super().generate_classifications(
+                    prompt, criteria, include_explanation=include_explanation, method=method
+                )
+
+        llm = CapturingMockLLM()
+        evaluator = ClassificationEvaluator(
+            name="judge",
+            llm=llm,
+            # No template_format: detection must recognise the format spec.
+            prompt_template=PromptTemplate(template="Similarity: {similarity:.2f}"),
+            choices={"good": 1.0, "bad": 0.0},
+        )
+
+        [score] = evaluator.evaluate({"similarity": 0.87654})
+
+        assert score is not None
+        prompt_arg = llm.prompts[0]
+        prompt_text = (
+            " ".join(
+                message.get("content", "") for message in prompt_arg if isinstance(message, dict)
+            )
+            if isinstance(prompt_arg, list)
+            else str(prompt_arg)
+        )
+        assert "Similarity: 0.88" in prompt_text
+
+    def test_string_format_spec_keeps_json_coercion(self):
+        """A string spec such as ``{value:s}`` still coerces via SmartString, so ints render."""
+
+        class CapturingMockLLM(MockLLM):
+            def __init__(self):
+                super().__init__()
+                self.prompts: List[str] = []
+
+            def generate_classifications(
+                self, prompt, criteria, include_explanation=True, method=None
+            ):
+                self.prompts.append(prompt)
+                return super().generate_classifications(
+                    prompt, criteria, include_explanation=include_explanation, method=method
+                )
+
+        llm = CapturingMockLLM()
+        evaluator = ClassificationEvaluator(
+            name="judge",
+            llm=llm,
+            prompt_template=PromptTemplate(template="Value: {value:s}", template_format="f-string"),
+            choices={"good": 1.0, "bad": 0.0},
+        )
+
+        evaluator.evaluate({"value": 7})
+
+        prompt_arg = llm.prompts[0]
+        prompt_text = (
+            " ".join(
+                message.get("content", "") for message in prompt_arg if isinstance(message, dict)
+            )
+            if isinstance(prompt_arg, list)
+            else str(prompt_arg)
+        )
+        assert "Value: 7" in prompt_text
+
+    def test_malformed_brace_template_does_not_raise_during_detection(self):
+        """Malformed braces fall back to the default format instead of crashing construction."""
+        evaluator = ClassificationEvaluator(
+            name="judge",
+            llm=MockLLM(),
+            prompt_template=PromptTemplate(template="Literal example {count: 3 and {unclosed"),
+            choices={"good": 1.0, "bad": 0.0},
+        )
+
+        [score] = evaluator.evaluate({})
+
+        assert score is not None
+
     def test_classification_evaluator_invalid_label(self):
         """An invalid label becomes a failure Score (no score/label), not an exception."""
         llm = MockLLM()
